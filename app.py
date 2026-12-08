@@ -212,115 +212,130 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ==========================================
-# LANGKAH 2 : INISIALISASI & SYNC (FIX PANDAS BUG)
+# LANGKAH 2 : INISIALISASI & SYNC (REVISI ANTI-LIMIT & ANTI-TIMPA)
 # ==========================================
 localS = LocalStorage()
 conn = st.connection("gsheets", type=GSheetsConnection)
 
 SHEET_ID = "1kRp5bxSGooJAFqprhcI7AGinBfdicjmYRY8OSh-_ngw"
 
-# ---> 1. TAMBAHKAN FUNGSI SUPER BARU INI <---
-def read_historical_safe(ttl_val=15): # <--- Tambahkan ttl_val=15 di sini
-    """Mencoba baca database 3 kali berturut-turut jika sinyal putus."""
+def read_historical_live():
+    """Membaca data terbaru langsung dari server (ttl=0) khusus untuk proses simpan/hapus."""
     for attempt in range(3):
         try:
-            time.sleep(random.uniform(0.1, 1.0)) # <--- Tambahkan Jitter ini
-            # ---> Ubah ttl=0 menjadi ttl=ttl_val di bawah ini
-            df = conn.read(worksheet="HISTORICAL", dtype=str, ttl=ttl_val)
+            time.sleep(random.uniform(0.1, 0.8))
+            df = conn.read(worksheet="HISTORICAL", dtype=str, ttl=0)
             return df.dropna(how='all')
         except Exception as e:
             if attempt < 2:
                 time.sleep(random.uniform(1.0, 2.0))
             else:
-                raise e 
+                raise e
     return pd.DataFrame()
 
-# ---> 2. REVISI AUTO SYNC LOGIC (MENCEGAH TERHAPUS MASSAL) <---
+@st.cache_data(ttl=120)
+def read_historical_cached():
+    """Membaca data dengan cache 2 menit untuk tampilan tabel & dashboard."""
+    return read_historical_live()
+
+# AUTO SYNC LOGIC (DENGAN CEK ANTI-DUPLIKAT)
 dex_queue = localS.getItem("dexter_historical_queue") or []
 if len(dex_queue) > 0:
     try:
         df_new = pd.DataFrame(dex_queue).astype(str)
-        # BACA DATA LAMA DENGAN SISTEM AUTO-RETRY
-        df_old = read_historical_safe()
-        
-        df_final = pd.concat([df_old, df_new], ignore_index=True).astype(str)
-        conn.update(worksheet="HISTORICAL", data=df_final)
-        
-        localS.deleteAll()
+        df_old = read_historical_live()
+
+        if not df_old.empty and 'ID Transaksi' in df_old.columns and 'ID Transaksi' in df_new.columns:
+            df_new = df_new[~df_new['ID Transaksi'].isin(df_old['ID Transaksi'])]
+
+        if not df_new.empty:
+            df_final = pd.concat([df_old, df_new], ignore_index=True).astype(str)
+            conn.update(worksheet="HISTORICAL", data=df_final)
+            read_historical_cached.clear()
+
+        localS.setItem("dexter_historical_queue", [])
         st.toast("♻️ DATA PENDING TERKIRIM!", icon="✅")
-    except Exception as e:
-        # JIKA GAGAL 3 KALI, BIARKAN SAJA DI HP. JANGAN PERNAH TIMPA DATA LAMA!
+    except Exception:
         st.toast(f"⚠️ OFFLINE: Menunggu Sinyal ({len(dex_queue)} Data di HP)", icon="⏳")
 
-# Load Master Data
-@st.cache_data(ttl=None) # <--- Ubah 600 menjadi None (Ingatan Permanen)
+# Load Master Data (Tanpa try-except di dalam cache agar error tidak terkunci permanen)
+@st.cache_data(ttl=None)
 def load_master_data():
-    try:
-        df = conn.read(worksheet="MASTER", ttl=600)
-        df.columns = df.columns.str.strip()
+    time.sleep(random.uniform(0.2, 1.2))
+    df = conn.read(worksheet="MASTER", ttl=0)
+    df.columns = df.columns.str.strip()
 
-        def super_cleaner(val):
-            if pd.isna(val): return None
-            val_str = str(val).strip()
-            val_str = re.sub(r'[^\d,\.-]', '', val_str)
-            if val_str == '': return None
+    def super_cleaner(val):
+        if pd.isna(val): return None
+        val_str = str(val).strip()
+        val_str = re.sub(r'[^\d,\.-]', '', val_str)
+        if val_str == '': return None
 
-            dots = val_str.count('.')
-            commas = val_str.count(',')
+        dots = val_str.count('.')
+        commas = val_str.count(',')
 
-            if commas == 1 and dots == 0:
-                val_str = val_str.replace(',', '.') 
-            elif commas == 0 and dots == 1:
-                pass 
-            elif commas > 0 and dots > 0:
-                if val_str.rfind(',') > val_str.rfind('.'): 
-                    val_str = val_str.replace('.', '').replace(',', '.') 
-                else: 
-                    val_str = val_str.replace(',', '') 
-            elif commas > 0 and dots == 0: 
+        if commas == 1 and dots == 0:
+            val_str = val_str.replace(',', '.') 
+        elif commas > 0 and dots > 0:
+            if val_str.rfind(',') > val_str.rfind('.'): 
+                val_str = val_str.replace('.', '').replace(',', '.') 
+            else: 
                 val_str = val_str.replace(',', '') 
-            elif dots > 1: 
-                val_str = val_str.replace('.', '') 
+        elif commas > 0 and dots == 0: 
+            val_str = val_str.replace(',', '') 
+        elif dots > 1: 
+            val_str = val_str.replace('.', '') 
 
-            return pd.to_numeric(val_str, errors='coerce')
+        return pd.to_numeric(val_str, errors='coerce')
 
-        if 'Tinggi' in df.columns: df['Tinggi'] = df['Tinggi'].apply(super_cleaner)
-        if 'Liter' in df.columns: df['Liter'] = df['Liter'].apply(super_cleaner)
+    if 'Tinggi' in df.columns: df['Tinggi'] = df['Tinggi'].apply(super_cleaner)
+    if 'Liter' in df.columns: df['Liter'] = df['Liter'].apply(super_cleaner)
 
-        return df.dropna(subset=['Tinggi', 'Liter'])
-    except Exception as e: 
-        return pd.DataFrame()
+    df_clean = df.dropna(subset=['Tinggi', 'Liter'])
+    if df_clean.empty:
+        raise ValueError("Data MASTER kosong")
+    return df_clean
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=3600)
 def load_settings():
-    try:
-        # BACA SHEET "SETTING USAGE"
-        df_set = conn.read(worksheet="SETTING USAGE", ttl=600)
-        df_set.columns = df_set.columns.str.strip()
-        # Wajib ganti 'Tank' jadi 'TANGKI'
-        return df_set.dropna(subset=['TANGKI'])
-    except Exception as e:
-        st.sidebar.error(f"Gagal Load Setting: {e}")
-        return pd.DataFrame()
+    time.sleep(random.uniform(0.2, 1.2))
+    df_set = conn.read(worksheet="SETTING USAGE", ttl=0)
+    df_set.columns = df_set.columns.str.strip()
+    df_clean = df_set.dropna(subset=['TANGKI'])
+    if df_clean.empty:
+        raise ValueError("Data SETTING USAGE kosong")
+    return df_clean
 
-df_master = load_master_data()
-df_settings = load_settings()
+@st.cache_data(ttl=3600)
+def load_usage_per_area():
+    df_limit_sheet = conn.read(worksheet="USAGE PER AREA", ttl=0)
+    return dict(zip(
+        df_limit_sheet['AREA'].astype(str).str.strip().str.upper(),
+        pd.to_numeric(df_limit_sheet['USAGE (L)'], errors='coerce').fillna(0)
+    ))
 
-# LOGIKA DINAMIS STATUS TANGKI (SUDAH DISESUAIKAN HEADERNYA)
+try:
+    df_master = load_master_data()
+except Exception:
+    df_master = pd.DataFrame()
+
+try:
+    df_settings = load_settings()
+except Exception as e:
+    st.sidebar.error(f"Gagal Load Setting: {e}")
+    df_settings = pd.DataFrame()
+
 def get_status_info(tank_id, volume_val):
-    # Default jika belum ada setting di excel
     batas_aman, batas_cukup = 15000, 5000 
     area_name = "N/A"
     
-    # Ganti 'Tank' jadi 'TANGKI'
     if not df_settings.empty and 'TANGKI' in df_settings.columns:
         match = df_settings[df_settings['TANGKI'].astype(str).str.strip() == str(tank_id).strip()]
         if not match.empty:
-            # Ganti dengan header baru: BATAS AMAN dan BATAS CUKUP
-            batas_aman = pd.to_numeric(match['BATAS AMAN'].values[0], errors='coerce')
-            batas_cukup = pd.to_numeric(match['BATAS CUKUP'].values[0], errors='coerce')
-            
-            # Ganti 'Area' jadi 'AREA'
+            val_aman = pd.to_numeric(match['BATAS AMAN'].values[0], errors='coerce')
+            val_cukup = pd.to_numeric(match['BATAS CUKUP'].values[0], errors='coerce')
+            if not pd.isna(val_aman): batas_aman = val_aman
+            if not pd.isna(val_cukup): batas_cukup = val_cukup
             area_name = str(match['AREA'].values[0]) if 'AREA' in match.columns else "N/A"
             
     if volume_val >= batas_aman: return "status-aman", "AMAN", "#00ff00", area_name
@@ -356,13 +371,9 @@ def generate_report_image(df_print, tanggal, shift, total_vol):
     import io
     import streamlit as st
 
-    # --- BACA LIMIT DARI SPREADSHEET ---
+    # --- BACA LIMIT DARI CACHE LANGKAH 2 ---
     try:
-        df_limit_sheet = conn.read(worksheet="USAGE PER AREA", ttl=600) # <--- Ubah 0 jadi 600
-        LIMIT_STOK_AREA = dict(zip(
-            df_limit_sheet['AREA'].str.strip().str.upper(), 
-            df_limit_sheet['USAGE (L)'].astype(float)
-        ))
+        LIMIT_STOK_AREA = load_usage_per_area()
     except Exception as e:
         st.sidebar.error(f"Gagal baca sheet USAGE PER AREA: {e}")
         LIMIT_STOK_AREA = {}
@@ -739,8 +750,8 @@ with tab_input:
                                     # Mencegah 2 Fuelman menulis data di sel Spreadsheet yang sama persis
                                     time.sleep(random.uniform(0.5, 2.5))
                                     
-                                    # ---> MENGGUNAKAN FUNGSI AUTO-RETRY
-                                    df_old = read_historical_safe()
+                                    # ---> BACA DATA LIVE TERBARU (TTL=0) AGAR TIDAK TIMPA DATA FUELMAN LAIN
+                                    df_old = read_historical_live()
                                     
                                     # ---> 2. SISTEM QC ANTI-DOUBLE INPUT <---
                                     is_duplicate = False
@@ -773,13 +784,13 @@ with tab_input:
                                         
                                         # Bersihkan antrian offline jika ada
                                         if len(dex_queue) > 0: 
-                                            try: localS.deleteAll()
+                                            try: localS.setItem("dexter_historical_queue", [])
                                             except: pass
                                             
                                         st.toast(f"SUKSES: DATA TERKIRIM! (ID: {trx_id})", icon="🚀")
                                         time.sleep(1.5)
                                         st.session_state.konfirmasi_kirim = False # Tutup mode konfirmasi
-                                        st.cache_data.clear() # Paksa refresh memory
+                                        read_historical_cached.clear() # Hapus cache HISTORICAL saja (MASTER tetap aman)
                                         st.rerun()
                                     else:
                                         # Jika terdeteksi duplikat, batalkan pengiriman secara diam-diam
@@ -832,7 +843,7 @@ def render_laporan_stock(tgl_laporan, shift_selected, tgl_pilih_indo):
 
     try:
         # Tambahkan dtype=str
-        df_report = read_historical_safe(ttl_val=300) # <--- PASTIKAN ADA ANGKA 300 INI
+        df_report = read_historical_cached().copy()
         
         # Inisialisasi df_filtered kosong untuk jaga-jaga
         df_filtered = pd.DataFrame()
@@ -882,7 +893,7 @@ def render_laporan_stock(tgl_laporan, shift_selected, tgl_pilih_indo):
                 st.markdown("<br>", unsafe_allow_html=True)
 
             else:
-                st.info(f"⚠️ BELUM ADA DATA UNTUK {shift} DI TANGGAL {tgl_pilih_indo}.")
+                st.info(f"⚠️ BELUM ADA DATA UNTUK {shift_selected} DI TANGGAL {tgl_pilih_indo}.")
         else: 
             st.warning("DATABASE KOSONG.")
 
@@ -956,7 +967,7 @@ def render_laporan_stock(tgl_laporan, shift_selected, tgl_pilih_indo):
         
         with col_btn1:
             if st.button("🔄 REFRESH", use_container_width=True): 
-                st.cache_data.clear()
+                read_historical_cached.clear()
                 st.rerun()
                 
         with col_btn2:
@@ -1013,7 +1024,7 @@ with tab_dashboard:
 def render_dashboard_analytics():
     try:
         # Tambahkan dtype=str
-        df_dash = read_historical_safe(ttl_val=300)
+        df_dash = read_historical_cached().copy()
         df_dash = df_dash.dropna(how='all')
         
         if not df_dash.empty:
@@ -1089,13 +1100,13 @@ with st.sidebar.expander("🗑️ HAPUS DATA (KHUSUS ADMIN / PENGAWAS)"):
         pass_input = st.text_input("Password:", type="password")
         
         if st.button("🔥 HAPUS 1 BARIS", use_container_width=True):
-            if pass_input == "hapus": 
+            if pass_input == st.secrets.get("ADMIN_PASSWORD", "hapus"): 
                 row_target = mapping_index[target_hapus]
                 
                 with st.spinner("Mencari & Menghapus 1 Data..."):
                     try:
-                        # WAJIB BACA STRING
-                        df_current = read_historical_safe()
+                        # WAJIB BACA LIVE TERBARU
+                        df_current = read_historical_live()
                         
                         matches = df_current[
                             (df_current['Tanggal'].astype(str).str.strip() == str(row_target['Tanggal']).strip()) &
@@ -1110,7 +1121,7 @@ with st.sidebar.expander("🗑️ HAPUS DATA (KHUSUS ADMIN / PENGAWAS)"):
                             conn.update(worksheet="HISTORICAL", data=df_updated)
                             st.toast("1 BARIS BERHASIL DIHAPUS!", icon="🗑️")
                             time.sleep(1.5)
-                            st.cache_data.clear() # Paksa refresh
+                            read_historical_cached.clear()
                             st.rerun()
                         else:
                             st.warning("Data sudah tidak ada di server.")
